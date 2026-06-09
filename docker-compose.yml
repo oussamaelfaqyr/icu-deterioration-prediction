@@ -1,67 +1,38 @@
 
+# ─────────────────────────────────────────────────────────────────────────────
+# ICU Deterioration — Full Stack (Local dev + VPS)
+#
+# Usage (local):
+#   docker compose up --build
+#
+# Usage (VPS, pull pre-built API image):
+#   ICU_API_IMAGE=ghcr.io/oussamaelfaqyr/icu-api:latest docker compose up -d
+#
+# All services reachable at:
+#   FastAPI    → http://localhost:8000
+#   MLflow     → http://localhost:5000
+#   Streamlit  → http://localhost:8501
+#   Prometheus → http://localhost:9090
+#   Grafana    → http://localhost:3000  (admin / icuadmin)
+#   Airflow    → http://localhost:8080  (admin / admin)
+# ─────────────────────────────────────────────────────────────────────────────
 
-# Shared network so every service can reach each other by hostname
 networks:
   icu-net:
     driver: bridge
 
-# Persistent volumes
 volumes:
-  mlflow-db:
   prometheus-data:
   grafana-data:
   airflow-db:
   airflow-logs:
+  mlflow-data:
 
 services:
 
-  # ── 1. FastAPI inference service ─────────────────────────────────────────────
-  api:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: icu-api
-    ports:
-      - "8000:8000"
-    environment:
-      MLFLOW_TRACKING_URI: http://mlflow:5000
-    volumes:
-      # Mount live artefacts so you don't need to rebuild the image after dvc repro
-      - ./mimic_processed:/app/mimic_processed:ro
-      - ./mlruns:/app/mlruns
-      - ./mlflow.db:/app/mlflow.db
-      - ./prediction_log.jsonl:/app/prediction_log.jsonl
-    depends_on:
-      mlflow:
-        condition: service_healthy
-    networks:
-      - icu-net
-    restart: unless-stopped
-
-  # ── 1.5 Streamlit Dashboard ──────────────────────────────────────────────────
-  dashboard:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: icu-dashboard
-    command: streamlit run dashboard/app.py --server.port=8501 --server.address=0.0.0.0
-    ports:
-      - "8501:8501"
-    environment:
-      - API_URL=http://api:8000
-    volumes:
-      - ./dashboard:/app/dashboard:ro
-    depends_on:
-      - api
-    networks:
-      - icu-net
-    restart: unless-stopped
-
-  # ── 2. MLflow tracking server ────────────────────────────────────────────────
+  # ── 1. MLflow tracking server ──────────────────────────────────────────────
   mlflow:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    image: ghcr.io/mlflow/mlflow:v2.13.2
     container_name: icu-mlflow
     ports:
       - "5000:5000"
@@ -75,16 +46,65 @@ services:
       - ./mlruns:/mlflow/mlruns
       - ./mlflow.db:/mlflow/mlflow.db
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/')"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/health')"]
       interval: 15s
       timeout: 5s
       retries: 5
-      start_period: 20s
+      start_period: 30s
     networks:
       - icu-net
     restart: unless-stopped
 
-  # ── 3. Prometheus ────────────────────────────────────────────────────────────
+  # ── 2. FastAPI inference service ───────────────────────────────────────────
+  api:
+    # On VPS: set ICU_API_IMAGE env var to use the pre-built GHCR image.
+    # Locally: builds from source.
+    image: ${ICU_API_IMAGE:-icu-api-local}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: icu-api
+    ports:
+      - "8000:8000"
+    environment:
+      # Point to the MLflow container; model is also baked on disk as fallback
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+    volumes:
+      # Mount live artefacts for quick iteration (no rebuild needed)
+      - ./mimic_processed:/app/mimic_processed:ro
+      - ./mlruns:/app/mlruns:ro
+      - ./mlflow.db:/app/mlflow.db:ro
+      - ./prediction_log.jsonl:/app/prediction_log.jsonl
+    depends_on:
+      mlflow:
+        condition: service_healthy
+    networks:
+      - icu-net
+    restart: unless-stopped
+
+  # ── 3. Streamlit Dashboard ─────────────────────────────────────────────────
+  dashboard:
+    image: ${ICU_API_IMAGE:-icu-api-local}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: icu-dashboard
+    command: streamlit run streamlit_app.py --server.port=8501 --server.address=0.0.0.0
+    ports:
+      - "8501:8501"
+    environment:
+      - API_URL=http://api:8000
+      - MLFLOW_TRACKING_URI=http://mlflow:5000
+    volumes:
+      - ./streamlit_artifacts:/app/streamlit_artifacts:ro
+      - ./mimic_processed:/app/mimic_processed:ro
+    depends_on:
+      - api
+    networks:
+      - icu-net
+    restart: unless-stopped
+
+  # ── 4. Prometheus ──────────────────────────────────────────────────────────
   prometheus:
     image: prom/prometheus:v2.52.0
     container_name: icu-prometheus
@@ -96,13 +116,13 @@ services:
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"
       - "--storage.tsdb.path=/prometheus"
-      - "--web.enable-lifecycle"          # allows hot-reload via /-/reload
+      - "--web.enable-lifecycle"
       - "--storage.tsdb.retention.time=30d"
     networks:
       - icu-net
     restart: unless-stopped
 
-  # ── 4. Grafana ───────────────────────────────────────────────────────────────
+  # ── 5. Grafana ────────────────────────────────────────────────────────────
   grafana:
     image: grafana/grafana:10.4.2
     container_name: icu-grafana
@@ -122,7 +142,7 @@ services:
       - icu-net
     restart: unless-stopped
 
-  # ── 5. Airflow (standalone — easiest for local dev) ──────────────────────────
+  # ── 6. Airflow (standalone) ───────────────────────────────────────────────
   airflow:
     image: apache/airflow:2.9.1-python3.11
     container_name: icu-airflow
@@ -140,13 +160,12 @@ services:
       - ./airflow/dags:/opt/airflow/dags:ro
       - airflow-logs:/opt/airflow/logs
       - airflow-db:/opt/airflow
-      # Mount the ICU project so the DAG can run dvc repro
-      - .:/opt/icu_project
+      - .:/opt/icu_project:ro
     command: >
       bash -c "
         airflow db migrate &&
-        airflow users create --username admin --password admin \
-          --firstname ICU --lastname Admin --role Admin --email admin@icu.local &&
+        airflow users create --username admin --password admin
+          --firstname ICU --lastname Admin --role Admin --email admin@icu.local || true &&
         airflow webserver --port 8080 &
         airflow scheduler
       "
