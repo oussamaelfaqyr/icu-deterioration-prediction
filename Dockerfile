@@ -41,6 +41,9 @@ COPY patch_mlflow_paths.py ./patch_mlflow_paths.py
 # Patch the MLflow SQLite DB with Docker absolute paths
 RUN python patch_mlflow_paths.py
 
+# Force MLflow DB migration during build so multiple Uvicorn workers don't race on startup
+RUN python -c "from mlflow.tracking import MlflowClient; MlflowClient(tracking_uri='sqlite:///mlflow.db')"
+
 # Create dirs for runtime files
 RUN mkdir -p /app/logs
 

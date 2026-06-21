@@ -5,6 +5,18 @@ on:
     tags:
       - "v*"          # triggers on v1.0, v2.3.1, etc.
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Services breakdown:
+#   icu-api image (custom — built in docker.yml, pushed to GHCR):
+#     - api       (uvicorn, port 8000)
+#     - dashboard (streamlit, port 8501)
+#   Upstream public images (pulled automatically at deploy time):
+#     - mlflow    (ghcr.io/mlflow/mlflow)
+#     - prometheus(prom/prometheus)
+#     - grafana   (grafana/grafana)
+#     - airflow   (apache/airflow)
+# ─────────────────────────────────────────────────────────────────────────────
+
 env:
   IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/icu-api
 
@@ -27,32 +39,70 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Pull tagged image
-        run: docker pull ${{ env.IMAGE_NAME }}:${{ github.sha }} || docker pull ${{ env.IMAGE_NAME }}:latest
-
-      # ── Swap in the new image and restart the api service ─────────────────
-      # Replace this step with your actual deploy command (e.g. SSH, kubectl, etc.)
-      - name: Deploy via Docker Compose
+      - name: Pull custom image from GHCR
         run: |
-          echo "IMAGE_TAG=${{ github.sha }}" >> .env
-          docker compose up -d --no-build api
-        # If deploying to a remote host, use:
-        # ssh ${{ secrets.DEPLOY_HOST }} "cd /opt/icu && docker compose up -d --no-build api"
+          # Pull the pre-built icu-api image (shared by `api` and `dashboard`).
+          # Upstream images (mlflow, prometheus, grafana, airflow) are pulled
+          # automatically by docker compose on the next step.
+          docker pull ${{ env.IMAGE_NAME }}:${{ github.sha }} \
+            || docker pull ${{ env.IMAGE_NAME }}:latest
 
-      # ── Health check with retries ──────────────────────────────────────────
-      - name: Health check
+      # ── Bring up the full stack ────────────────────────────────────────────
+      # ICU_API_IMAGE tells docker-compose to use the pre-built GHCR image
+      # for both `api` and `dashboard` instead of rebuilding locally.
+      # For VPS deploy, replace with:
+      #   ssh ${{ secrets.DEPLOY_HOST }} "cd /opt/icu && \
+      #     ICU_API_IMAGE=${{ env.IMAGE_NAME }}:${{ github.sha }} \
+      #     docker compose up -d --no-build"
+      - name: Deploy full stack via Docker Compose
+        run: |
+          # Use SHA-tagged image; fall back to :latest if SHA tag wasn't pushed
+          export ICU_API_IMAGE="${{ env.IMAGE_NAME }}:${{ github.sha }}"
+          docker inspect "$ICU_API_IMAGE" > /dev/null 2>&1 \
+            || export ICU_API_IMAGE="${{ env.IMAGE_NAME }}:latest"
+
+          echo "Deploying with ICU_API_IMAGE=${ICU_API_IMAGE}"
+          echo "ICU_API_IMAGE=${ICU_API_IMAGE}" >> .env
+
+          # --no-build: never rebuild locally — all images must already exist
+          docker compose up -d --no-build
+
+      # ── Health checks ──────────────────────────────────────────────────────
+      - name: Health check — FastAPI
         run: |
           for i in $(seq 1 10); do
-            STATUS=$(curl -sf http://localhost:8000/health | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('status',''))" 2>/dev/null || echo "")
+            STATUS=$(curl -sf http://localhost:8000/health \
+              | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('status',''))" \
+              2>/dev/null || echo "")
             if [ "$STATUS" = "ok" ]; then
-              echo "Health check passed on attempt $i"
-              exit 0
+              echo "FastAPI health check passed on attempt $i"
+              break
             fi
-            echo "Attempt $i: not ready yet, retrying in 5s..."
+            echo "Attempt $i: FastAPI not ready, retrying in 5s..."
             sleep 5
+            if [ $i -eq 10 ]; then
+              echo "FastAPI health check failed after 10 attempts"
+              docker compose logs api
+              exit 1
+            fi
           done
-          echo "Health check failed after 10 attempts"
-          exit 1
+
+      - name: Health check — Streamlit Dashboard
+        run: |
+          for i in $(seq 1 10); do
+            HTTP=$(curl -sf -o /dev/null -w "%{http_code}" http://localhost:8501/ 2>/dev/null || echo "")
+            if [ "$HTTP" = "200" ]; then
+              echo "Streamlit health check passed on attempt $i"
+              break
+            fi
+            echo "Attempt $i: Streamlit not ready (HTTP $HTTP), retrying in 5s..."
+            sleep 5
+            if [ $i -eq 10 ]; then
+              echo "Streamlit health check failed after 10 attempts"
+              docker compose logs dashboard
+              exit 1
+            fi
+          done
 
       - name: Notify success
         run: echo "Deployment of ${{ github.ref_name }} complete."

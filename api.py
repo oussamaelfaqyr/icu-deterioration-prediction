@@ -165,6 +165,14 @@ def preprocess(raw: pd.DataFrame) -> np.ndarray:
 
     # 7. sklearn preprocessor (impute + scale)
     preprocessor = pipe["preprocessor"]
+    
+    # Gracefully handle missing columns in the API request payload
+    if hasattr(preprocessor, "feature_names_in_"):
+        expected_cols = preprocessor.feature_names_in_
+        missing_cols = set(expected_cols) - set(df.columns)
+        for col in missing_cols:
+            df[col] = np.nan
+            
     X = preprocessor.transform(df)
 
     # 8. Variance threshold

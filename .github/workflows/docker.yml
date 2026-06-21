@@ -6,6 +6,13 @@ on:
   pull_request:
     branches: [master]
 
+# ─────────────────────────────────────────────────────────────────────────────
+# NOTE: Only ONE custom image is built here (icu-api).
+# It is shared by the `api` (uvicorn) and `dashboard` (streamlit) services.
+# The remaining services — mlflow, prometheus, grafana, airflow — use upstream
+# public images that are pulled directly at deploy time; no push is needed.
+# ─────────────────────────────────────────────────────────────────────────────
+
 env:
   IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/icu-api
 
@@ -52,13 +59,19 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build & Push Docker image
+        # Builds the single icu-api image used by both `api` and `dashboard` services.
+        # Upstream images (airflow, grafana, prometheus, mlflow) are NOT built here —
+        # they are pulled from their official registries at deploy time.
         uses: docker/build-push-action@v5
         with:
           context: .
-          # Push only if merging to master
           push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
           tags: |
             ${{ env.IMAGE_NAME }}:latest
             ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.created=${{ github.event.head_commit.timestamp }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

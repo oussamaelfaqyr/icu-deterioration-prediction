@@ -84,10 +84,12 @@ services:
 
   # ── 3. Streamlit Dashboard ─────────────────────────────────────────────────
   dashboard:
+    # Same image as the API — different entrypoint (streamlit instead of uvicorn)
     image: ${ICU_API_IMAGE:-icu-api-local}
     build:
       context: .
       dockerfile: Dockerfile
+      # Only built locally when ICU_API_IMAGE is not set
     container_name: icu-dashboard
     command: streamlit run streamlit_app.py --server.port=8501 --server.address=0.0.0.0
     ports:
